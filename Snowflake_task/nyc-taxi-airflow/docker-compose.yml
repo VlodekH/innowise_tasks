@@ -1,0 +1,16 @@
+services:
+  airflow:
+    image: apache/airflow:3.4.0-python3.12
+    container_name: nyc_taxi_airflow
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=sqlite:////opt/airflow/airflow.db
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__CORE__TEST_CONNECTION=Enabled
+      - AIRFLOW__API__SECRET_KEY=super_secret_key_for_local_dev_12345
+      - _PIP_ADDITIONAL_REQUIREMENTS=apache-airflow-providers-snowflake apache-airflow-providers-common-sql snowflake-connector-python[pandas] requests pyarrow
+    volumes:
+      - ./dags:/opt/airflow/dags
+    ports:
+      - "8080:8080"
+    command: standalone

@@ -1,0 +1,5 @@
+apache-airflow-providers-snowflake>=6.0.0
+apache-airflow-providers-common-sql>=1.20.0
+snowflake-connector-python[pandas]
+requests
+pyarrow
