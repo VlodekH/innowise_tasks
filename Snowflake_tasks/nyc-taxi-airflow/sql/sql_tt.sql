@@ -1,0 +1,27 @@
+USE ROLE SYSADMIN;
+USE WAREHOUSE TAXI_WH;
+USE DATABASE NYC_TAXI_DWH;
+USE SCHEMA STAGE_3_DM;
+
+-- DML 1: Delete disputed trips and query historical state BEFORE the statement
+DELETE FROM NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS
+WHERE payment_type_id = 4;
+
+SET delete_query_id = LAST_QUERY_ID();
+
+SELECT COUNT(*) AS rows_before_delete
+FROM NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS BEFORE(STATEMENT => $delete_query_id);
+
+-- DML 2: Restore deleted rows using Time Travel
+INSERT INTO NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS
+SELECT *
+FROM NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS BEFORE(STATEMENT => $delete_query_id)
+WHERE payment_type_id = 4;
+
+-- DDL 1: Drop and instantly restore a dimension table via UNDROP
+DROP TABLE NYC_TAXI_DWH.STAGE_3_DM.DIM_PAYMENT_TYPES;
+UNDROP TABLE NYC_TAXI_DWH.STAGE_3_DM.DIM_PAYMENT_TYPES;
+
+-- DDL 2: Create a Zero-Copy Clone of FACT_TRIPS as of 5 minutes ago
+CREATE OR REPLACE TABLE NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS_CLONE
+CLONE NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS AT(OFFSET => -60*5);
