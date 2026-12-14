@@ -1,4 +1,5 @@
-
+-- Run in the schema that contains the existing test_2 procedure.
+/* Inactive example fixture from the exercise. The batch below calls the installed test_2.
 USE DATABASE NYC_TAXI_DWH;
 CREATE OR REPLACE PROCEDURE test_2(
     p_batch_date VARCHAR,
@@ -13,17 +14,18 @@ BEGIN
     RETURN 'Executed test_2(' || :p_batch_date || ', ' || :p_cutoff_ts || ', ' || :p_prev_date || ')';
 END;
 $$;
-
+*/
 
 CREATE OR REPLACE PROCEDURE run_test_2_batch()
 RETURNS VARCHAR
 LANGUAGE SQL
+EXECUTE AS CALLER
 AS
 $$
 DECLARE
-    v_arg1 VARCHAR;
-    v_arg2 VARCHAR;
-    v_arg3 VARCHAR;
+    v_arg1 DATE;
+    v_arg2 TIMESTAMP_NTZ;
+    v_arg3 DATE;
     v_count INT DEFAULT 0;
     cur CURSOR FOR
         WITH batch_inputs(step_num, arg1, arg2) AS (
@@ -50,9 +52,9 @@ DECLARE
                 (20, '2025-07-03', '2025-07-07 10:53:30.915895000')
         )
         SELECT
-            arg1,
-            arg2,
-            LAG(arg1, 1, '2025-01-28') OVER (ORDER BY step_num) AS arg3
+            CAST(arg1 AS DATE) AS arg1,
+            CAST(arg2 AS TIMESTAMP_NTZ) AS arg2,
+            CAST(LAG(arg1, 1, '2025-01-28') OVER (ORDER BY step_num) AS DATE) AS arg3
         FROM batch_inputs
         ORDER BY step_num;
 BEGIN
@@ -60,7 +62,7 @@ BEGIN
         v_arg1 := rec.arg1;
         v_arg2 := rec.arg2;
         v_arg3 := rec.arg3;
-        
+
         CALL test_2(:v_arg1, :v_arg2, :v_arg3);
         v_count := v_count + 1;
     END FOR;
@@ -69,5 +71,5 @@ BEGIN
 END;
 $$;
 
--- Execute the loop
+-- Run with AUTOCOMMIT = TRUE and no active transaction. test_2 keeps its transaction scope.
 CALL run_test_2_batch();

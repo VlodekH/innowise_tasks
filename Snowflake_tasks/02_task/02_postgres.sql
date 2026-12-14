@@ -1,3 +1,5 @@
+-- Run in the schema that contains the existing test_2 procedure.
+/* Inactive example fixture from the exercise. The batch below calls the installed test_2.
 CREATE OR REPLACE PROCEDURE test_2(
     p_batch_date VARCHAR,
     p_cutoff_ts  VARCHAR,
@@ -9,9 +11,11 @@ BEGIN
     RAISE NOTICE 'Executing test_2(%, %, %)', p_batch_date, p_cutoff_ts, p_prev_date;
 END;
 $$;
+*/
 
 CREATE OR REPLACE PROCEDURE run_test_2_batch()
 LANGUAGE plpgsql
+SECURITY INVOKER
 AS $$
 DECLARE
     rec RECORD;
@@ -41,16 +45,17 @@ BEGIN
                 (20, '2025-07-03', '2025-07-07 10:53:30.915895000')
         )
         SELECT
-            arg1,
-            arg2,
-            LAG(arg1, 1, '2025-01-28') OVER (ORDER BY step_num) AS arg3
+            CAST(arg1 AS DATE) AS arg1,
+            CAST(arg2 AS TIMESTAMP) AS arg2,
+            CAST(LAG(arg1, 1, '2025-01-28') OVER (ORDER BY step_num) AS DATE) AS arg3
         FROM batch_inputs
         ORDER BY step_num
     LOOP
         CALL test_2(rec.arg1, rec.arg2, rec.arg3);
+        COMMIT;
     END LOOP;
 END;
 $$;
 
--- Execute the loop
+-- Run as a top-level CALL with autocommit enabled.
 CALL run_test_2_batch();
