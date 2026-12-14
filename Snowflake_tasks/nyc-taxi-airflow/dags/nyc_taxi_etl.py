@@ -21,8 +21,8 @@ with DAG(
     schedule=None,
     catchup=False,
     params={
-        "year_month": Param("2026-01", type="string"),
-        "row_limit": Param(50000, type="integer"),
+        "year_month": Param("2026-01", type="string", pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$"),
+        "row_limit": Param(50000, type="integer", minimum=1),
     },
     tags=["snowflake", "dwh", "nyc_taxi"],
 ) as dag:
@@ -53,31 +53,50 @@ with DAG(
             if not success or nrows != len(df):
                 raise RuntimeError(f"Taxi zone staging load was incomplete: loaded {nrows} of {len(df)} rows")
 
-            # Publish the complete snapshot and its audit entry in the same transaction.
+            # Publish the snapshot and audit together, emitting only actual changes to the stream.
             cursor.execute("BEGIN TRANSACTION")
             try:
                 cursor.execute(
                     f"""
-                    INSERT OVERWRITE INTO NYC_TAXI_DWH.STAGE_1_RAW.RAW_ZONES
-                        (LOCATIONID, BOROUGH, ZONE, SERVICE_ZONE)
-                    SELECT LOCATIONID, BOROUGH, ZONE, SERVICE_ZONE
-                    FROM {staging_table}
+                    MERGE INTO NYC_TAXI_DWH.STAGE_1_RAW.RAW_ZONES AS target
+                    USING {staging_table} AS source
+                        ON target.LOCATIONID = source.LOCATIONID
+                    WHEN MATCHED AND (
+                        target.BOROUGH IS DISTINCT FROM source.BOROUGH OR
+                        target.ZONE IS DISTINCT FROM source.ZONE OR
+                        target.SERVICE_ZONE IS DISTINCT FROM source.SERVICE_ZONE
+                    ) THEN UPDATE SET
+                        target.BOROUGH = source.BOROUGH,
+                        target.ZONE = source.ZONE,
+                        target.SERVICE_ZONE = source.SERVICE_ZONE,
+                        target.LOAD_TIMESTAMP = CURRENT_TIMESTAMP()
+                    WHEN NOT MATCHED THEN INSERT (LOCATIONID, BOROUGH, ZONE, SERVICE_ZONE)
+                        VALUES (source.LOCATIONID, source.BOROUGH, source.ZONE, source.SERVICE_ZONE)
+                    """
+                )
+                rows_inserted, rows_updated = cursor.fetchone()
+                cursor.execute(
+                    f"""
+                    DELETE FROM NYC_TAXI_DWH.STAGE_1_RAW.RAW_ZONES
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM {staging_table} AS source WHERE source.LOCATIONID = RAW_ZONES.LOCATIONID
+                    )
                     """
                 )
                 cursor.execute(
                     """
                     INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG
                         (procedure_name, target_table, rows_inserted, rows_updated)
-                    VALUES ('AIRFLOW_WRITE_PANDAS', 'STAGE_1_RAW.RAW_ZONES', %s, 0);
+                    VALUES ('AIRFLOW_WRITE_PANDAS', 'STAGE_1_RAW.RAW_ZONES', %s, %s);
                     """,
-                    (nrows,),
+                    (rows_inserted, rows_updated),
                 )
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
 
-        return f"Idempotently loaded {nrows} rows into RAW_ZONES via write_pandas"
+        return f"RAW_ZONES: {rows_inserted} inserted, {rows_updated} updated from {nrows} staged rows"
 
     @task
     def download_and_put_trips(**context):
@@ -104,7 +123,8 @@ with DAG(
 
             hook = SnowflakeHook(snowflake_conn_id=SNOWFLAKE_CONN_ID)
             hook.run(
-                f"PUT file://{trimmed_path} @NYC_TAXI_DWH.STAGE_1_RAW.raw_internal_stage OVERWRITE=TRUE;"
+                f"PUT file://{trimmed_path} @NYC_TAXI_DWH.STAGE_1_RAW.raw_internal_stage "
+                "AUTO_COMPRESS=FALSE OVERWRITE=TRUE;"
             )
 
         return f"Uploaded trimmed {ym} parquet ({trimmed_table.num_rows} rows) to @raw_internal_stage"
@@ -114,28 +134,8 @@ with DAG(
         task_id="copy_stage_to_raw",
         conn_id=SNOWFLAKE_CONN_ID,
         autocommit=True,
-        split_statements=False,
-        sql="""
-            BEGIN
-                DELETE FROM NYC_TAXI_DWH.STAGE_1_RAW.RAW_TRIPS
-                WHERE file_name LIKE '%yellow_tripdata_{{ params.year_month }}.parquet%';
-
-                COPY INTO NYC_TAXI_DWH.STAGE_1_RAW.RAW_TRIPS (raw_data, file_name)
-                FROM (
-                    SELECT $1, METADATA$FILENAME
-                    FROM @NYC_TAXI_DWH.STAGE_1_RAW.raw_internal_stage
-                )
-                PATTERN = '.*yellow_tripdata_{{ params.year_month }}\\.parquet.*'
-                FILE_FORMAT = (FORMAT_NAME = 'NYC_TAXI_DWH.STAGE_1_RAW.parquet_fmt')
-                FORCE = TRUE;
-
-                LET v_rows_loaded INT := SQLROWCOUNT;
-
-                INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG
-                    (procedure_name, target_table, rows_inserted, rows_updated)
-                VALUES ('AIRFLOW_COPY_INTO', 'STAGE_1_RAW.RAW_TRIPS', :v_rows_loaded, 0);
-            END;
-            """,
+        sql="CALL NYC_TAXI_DWH.STAGE_1_RAW.SP_STAGE_TO_RAW(%(year_month)s);",
+        parameters={"year_month": "{{ params.year_month }}"},
     )
 
     raw_to_dds = SQLExecuteQueryOperator(

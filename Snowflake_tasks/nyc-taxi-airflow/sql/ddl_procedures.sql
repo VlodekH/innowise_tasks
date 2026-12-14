@@ -2,6 +2,64 @@ USE ROLE SYSADMIN;
 USE WAREHOUSE TAXI_WH;
 USE DATABASE NYC_TAXI_DWH;
 
+CREATE OR REPLACE PROCEDURE NYC_TAXI_DWH.STAGE_1_RAW.SP_STAGE_TO_RAW(P_YEAR_MONTH VARCHAR)
+RETURNS NUMBER
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_file_name VARCHAR;
+    v_copy_sql VARCHAR;
+    v_copy_query_id VARCHAR;
+    v_rows_loaded INT;
+    invalid_month EXCEPTION (-20001, 'Expected a year and month in YYYY-MM format.');
+    empty_load EXCEPTION (-20002, 'The staged Parquet file loaded no rows.');
+BEGIN
+    IF (P_YEAR_MONTH IS NULL OR NOT REGEXP_LIKE(P_YEAR_MONTH, '[0-9]{4}-(0[1-9]|1[0-2])')) THEN
+        RAISE invalid_month;
+    END IF;
+
+    v_file_name := 'yellow_tripdata_' || P_YEAR_MONTH || '.parquet';
+    v_copy_sql := 'COPY INTO NYC_TAXI_DWH.STAGE_1_RAW.RAW_TRIPS (RAW_DATA, FILE_NAME)
+        FROM (
+            SELECT $1, METADATA$FILENAME
+            FROM @NYC_TAXI_DWH.STAGE_1_RAW.RAW_INTERNAL_STAGE
+        )
+        FILES = (''' || v_file_name || ''')
+        FILE_FORMAT = (FORMAT_NAME = ''NYC_TAXI_DWH.STAGE_1_RAW.PARQUET_FMT'')
+        ON_ERROR = ABORT_STATEMENT
+        FORCE = TRUE';
+
+    BEGIN TRANSACTION;
+    BEGIN
+        DELETE FROM NYC_TAXI_DWH.STAGE_1_RAW.RAW_TRIPS
+        WHERE SPLIT_PART(FILE_NAME, '/', -1) IN (:v_file_name, :v_file_name || '.gz');
+
+        EXECUTE IMMEDIATE :v_copy_sql;
+        v_copy_query_id := SQLID;
+        SELECT COALESCE(SUM(GET_IGNORE_CASE(OBJECT_CONSTRUCT(*), 'rows_loaded')::INT), 0)
+            INTO :v_rows_loaded
+        FROM TABLE(RESULT_SCAN(:v_copy_query_id));
+
+        IF (v_rows_loaded = 0) THEN
+            RAISE empty_load;
+        END IF;
+
+        INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG (procedure_name, target_table, rows_inserted, rows_updated)
+        VALUES ('SP_STAGE_TO_RAW', 'STAGE_1_RAW.RAW_TRIPS', :v_rows_loaded, 0);
+
+        COMMIT;
+    EXCEPTION
+        WHEN OTHER THEN
+            ROLLBACK;
+            RAISE;
+    END;
+
+    RETURN v_rows_loaded;
+END;
+$$;
+
 -- ============================================================================
 -- 1. STAGE 1 (RAW) -> STAGE 2 (DDS)
 -- ============================================================================
@@ -12,9 +70,12 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
-    v_zones_affected INT DEFAULT 0;
+    v_zones_inserted INT DEFAULT 0;
+    v_zones_updated INT DEFAULT 0;
+    v_merge_query_id VARCHAR;
     v_trips_affected INT DEFAULT 0;
 BEGIN
+    BEGIN TRANSACTION;
     -- 1. Idempotent & deduplicated merge for Zones
     MERGE INTO NYC_TAXI_DWH.STAGE_2_DDS.DDS_ZONES AS target
     USING (
@@ -41,10 +102,13 @@ BEGIN
     WHEN NOT MATCHED THEN INSERT (location_id, borough, zone_name, service_zone)
         VALUES (src.location_id, src.borough, src.zone_name, src.service_zone);
 
-    v_zones_affected := SQLROWCOUNT;
+    v_merge_query_id := SQLID;
+    SELECT "number of rows inserted", "number of rows updated"
+        INTO :v_zones_inserted, :v_zones_updated
+    FROM TABLE(RESULT_SCAN(:v_merge_query_id));
 
     INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG (procedure_name, target_table, rows_inserted, rows_updated)
-    VALUES ('SP_RAW_TO_DDS', 'STAGE_2_DDS.DDS_ZONES', :v_zones_affected, 0);
+    VALUES ('SP_RAW_TO_DDS', 'STAGE_2_DDS.DDS_ZONES', :v_zones_inserted, :v_zones_updated);
 
     -- 2. Deduplicated merge & safe timestamp parsing for Trips
     MERGE INTO NYC_TAXI_DWH.STAGE_2_DDS.DDS_TRIPS AS target
@@ -98,7 +162,13 @@ BEGIN
     INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG (procedure_name, target_table, rows_inserted, rows_updated)
     VALUES ('SP_RAW_TO_DDS', 'STAGE_2_DDS.DDS_TRIPS', :v_trips_affected, 0);
 
-    RETURN 'DDS Processed - Zones: ' || :v_zones_affected || ', Trips: ' || :v_trips_affected;
+    COMMIT;
+    RETURN 'DDS processed: zones inserted ' || v_zones_inserted || ', zones updated ' || v_zones_updated
+        || ', trips inserted ' || v_trips_affected;
+EXCEPTION
+    WHEN OTHER THEN
+        ROLLBACK;
+        RAISE;
 END;
 $$;
 
@@ -112,9 +182,12 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
-    v_dim_zones INT DEFAULT 0;
+    v_zones_inserted INT DEFAULT 0;
+    v_zones_updated INT DEFAULT 0;
+    v_merge_query_id VARCHAR;
     v_fact_trips INT DEFAULT 0;
 BEGIN
+    BEGIN TRANSACTION;
     -- 1. Update DIM_ZONES dimension
     MERGE INTO NYC_TAXI_DWH.STAGE_3_DM.DIM_ZONES AS target
     USING (
@@ -135,10 +208,13 @@ BEGIN
     WHEN NOT MATCHED THEN INSERT (location_id, borough, zone_name, service_zone)
         VALUES (src.location_id, src.borough, src.zone_name, src.service_zone);
 
-    v_dim_zones := SQLROWCOUNT;
+    v_merge_query_id := SQLID;
+    SELECT "number of rows inserted", "number of rows updated"
+        INTO :v_zones_inserted, :v_zones_updated
+    FROM TABLE(RESULT_SCAN(:v_merge_query_id));
 
     INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG (procedure_name, target_table, rows_inserted, rows_updated)
-    VALUES ('SP_DDS_TO_DM', 'STAGE_3_DM.DIM_ZONES', :v_dim_zones, 0);
+    VALUES ('SP_DDS_TO_DM', 'STAGE_3_DM.DIM_ZONES', :v_zones_inserted, :v_zones_updated);
 
     -- 2. Load FACT_TRIPS fact table
     MERGE INTO NYC_TAXI_DWH.STAGE_3_DM.FACT_TRIPS AS target
@@ -176,10 +252,17 @@ BEGIN
     INSERT INTO NYC_TAXI_DWH.AUDIT.ETL_AUDIT_LOG (procedure_name, target_table, rows_inserted, rows_updated)
     VALUES ('SP_DDS_TO_DM', 'STAGE_3_DM.FACT_TRIPS', :v_fact_trips, 0);
 
-    RETURN 'DM Processed - Dim Zones: ' || :v_dim_zones || ', Fact Trips: ' || :v_fact_trips;
+    COMMIT;
+    RETURN 'DM processed: zones inserted ' || v_zones_inserted || ', zones updated ' || v_zones_updated
+        || ', trips inserted ' || v_fact_trips;
+EXCEPTION
+    WHEN OTHER THEN
+        ROLLBACK;
+        RAISE;
 END;
 $$;
 
 -- Grant execution rights to Airflow service role
+GRANT USAGE ON PROCEDURE NYC_TAXI_DWH.STAGE_1_RAW.SP_STAGE_TO_RAW(VARCHAR) TO ROLE ETL_ROLE;
 GRANT USAGE ON PROCEDURE NYC_TAXI_DWH.AUDIT.SP_RAW_TO_DDS() TO ROLE ETL_ROLE;
 GRANT USAGE ON PROCEDURE NYC_TAXI_DWH.AUDIT.SP_DDS_TO_DM() TO ROLE ETL_ROLE;
